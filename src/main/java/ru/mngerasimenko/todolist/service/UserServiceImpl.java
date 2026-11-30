@@ -27,6 +27,7 @@ import ru.mngerasimenko.todolist.repository.TaskListUserRepository;
 import ru.mngerasimenko.todolist.repository.TodoRepository;
 import ru.mngerasimenko.todolist.repository.UserRepository;
 import ru.mngerasimenko.todolist.settings.EmailProperties;
+import ru.mngerasimenko.todolist.util.TransactionUtils;
 
 import java.time.LocalDateTime;
 import java.util.List;
@@ -261,8 +262,14 @@ public class UserServiceImpl implements UserService {
             User savedUser = repository.saveAndFlush(user);
             log.info("Создан пользователь: id={}, name='{}'", savedUser.getId(), savedUser.getName());
 
-            // Отправка письма верификации (асинхронно)
-            emailService.sendVerificationEmail(savedUser.getEmail(), rawToken, savedUser.getPreferredEmailLocale());
+            // Письмо верификации — строго после коммита: @Async ставит его в пул немедленно,
+            // а при откате получатель остался бы с письмом и мёртвым токеном. Значения
+            // снимаем до закрытия транзакции: к моменту afterCommit entity уже вне её.
+            final String verifyEmail = savedUser.getEmail();
+            final String verifyToken = rawToken;
+            final String verifyLocale = savedUser.getPreferredEmailLocale();
+            TransactionUtils.runAfterCommit("user-verify-email",
+                    () -> emailService.sendVerificationEmail(verifyEmail, verifyToken, verifyLocale));
 
             return mapper.toDto(savedUser);
         } catch (DataIntegrityViolationException e) {
@@ -434,8 +441,14 @@ public class UserServiceImpl implements UserService {
             throw new IllegalArgumentException("Email " + newEmail + " уже используется");
         }
 
-        // Отправляем письмо верификации на новый email (язык — из preferredEmailLocale пользователя)
-        emailService.sendVerificationEmail(newEmail, rawToken, user.getPreferredEmailLocale());
+        // Письмо верификации на новый адрес — строго после коммита: при откате
+        // пользователь остался бы с письмом на адрес, которого в БД нет.
+        // Язык — из preferredEmailLocale пользователя.
+        final String verifyEmail = newEmail;
+        final String verifyToken = rawToken;
+        final String verifyLocale = user.getPreferredEmailLocale();
+        TransactionUtils.runAfterCommit("email-change-verify-email",
+                () -> emailService.sendVerificationEmail(verifyEmail, verifyToken, verifyLocale));
         log.info("Email изменён: userId={}, newEmail={}", userId, maskEmail(newEmail));
 
         // Evict кэша по старому и новому email

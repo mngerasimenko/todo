@@ -4,8 +4,6 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
-import org.springframework.transaction.support.TransactionSynchronization;
-import org.springframework.transaction.support.TransactionSynchronizationManager;
 import ru.mngerasimenko.todolist.dto.DueTodosResponse;
 import ru.mngerasimenko.todolist.dto.TodoDto;
 import ru.mngerasimenko.todolist.dto.TodoResponse;
@@ -25,6 +23,7 @@ import ru.mngerasimenko.todolist.repository.TaskListRepository;
 import ru.mngerasimenko.todolist.repository.TaskListUserRepository;
 import ru.mngerasimenko.todolist.repository.TodoRepository;
 import ru.mngerasimenko.todolist.repository.UserRepository;
+import ru.mngerasimenko.todolist.util.TransactionUtils;
 
 import org.springframework.security.access.AccessDeniedException;
 
@@ -132,7 +131,7 @@ public class TodoServiceImpl implements TodoService {
             final Long pushAuthorId = user.getId();
             final String pushAuthorName = user.getName();
             final String pushTodoName = savedTodo.getName();
-            runAfterCommit("new-todo-push", () -> pushNotificationService.notifyNewTodo(
+            TransactionUtils.runAfterCommit("new-todo-push", () -> pushNotificationService.notifyNewTodo(
                     pushListId, pushAuthorId, pushAuthorName, pushTodoName));
         }
 
@@ -144,7 +143,7 @@ public class TodoServiceImpl implements TodoService {
         // userId нужен для distinct-учёта (k-анонимность): строка всплывает только при N разных
         // авторах, поэтому track считает именно РАЗНЫХ пользователей (gate-чейн /ideas 2026-06-23).
         final Long trackUserId = user.getId();
-        runAfterCommit("suggestions", () -> suggestionService.track(trackText, trackPrivate, trackUserId));
+        TransactionUtils.runAfterCommit("suggestions", () -> suggestionService.track(trackText, trackPrivate, trackUserId));
 
         return todoMapper.toDto(savedTodo);
     }
@@ -295,36 +294,14 @@ public class TodoServiceImpl implements TodoService {
                 && flagStore.isEnabled(FeatureFlag.TODO_UPDATE_SYNC_PUSH)) {
             final Long syncListId = updatedTodo.getTaskList().getId();
             final Long syncTodoId = updatedTodo.getId();
-            // Строго afterCommit, по образцу пополнения словаря подсказок выше и ровно по той же
-            // причине, только цена ошибки тут выше: @Async отправляет НЕМЕДЛЕННО, то есть до
-            // коммита. Откат дал бы участникам команду перечитать список из-за правки, которой
-            // не было, а на нагрузке получатель успел бы прочитать ДОкоммитный снимок — то есть
-            // остался бы с устаревшей строкой, ради которой всё и делается, и второго пуша уже
-            // не будет.
-            if (TransactionSynchronizationManager.isSynchronizationActive()) {
-                TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
-                    @Override
-                    public void afterCommit() {
-                        // try/catch обязателен, как и в образце: Spring вызывает afterCommit УЖЕ
-                        // после коммита и пробрасывает исключение вызывающему, оставляя
-                        // транзакцию зафиксированной. Без перехвата отказ постановки в пул
-                        // (TaskRejectedException при shutdown; очередь пула по умолчанию
-                        // неограниченная) стал бы пятисоткой на успешно применённой правке,
-                        // и клиент повторил бы PUT.
-                        try {
-                            pushNotificationService.notifyTodoUpdated(syncListId, requestingUserId, syncTodoId);
-                        } catch (RuntimeException ex) {
-                            log.warn("[sync-push] afterCommit failed: {}", ex.toString());
-                        }
-                    }
-                });
-            } else {
-                try {
-                    pushNotificationService.notifyTodoUpdated(syncListId, requestingUserId, syncTodoId);
-                } catch (RuntimeException ex) {
-                    log.warn("[sync-push] inline notify failed: {}", ex.toString());
-                }
-            }
+            // Строго afterCommit через общий хелпер: @Async отправляет НЕМЕДЛЕННО, то есть
+            // до коммита, и откат дал бы участникам команду перечитать список из-за правки,
+            // которой не было. На нагрузке получатель успел бы прочитать ДОкоммитный снимок —
+            // остался бы с устаревшей строкой, ради которой всё и делается, а второго пуша
+            // уже не будет. Ручная копия здесь расходилась с образцом: логировала
+            // {@code ex.toString()} без стектрейса и молчала в ветке без транзакции.
+            TransactionUtils.runAfterCommit("sync-push",
+                    () -> pushNotificationService.notifyTodoUpdated(syncListId, requestingUserId, syncTodoId));
         }
         return todoMapper.toDto(updatedTodo);
     }
@@ -467,7 +444,7 @@ public class TodoServiceImpl implements TodoService {
             final Long pushListId = todo.getTaskList().getId();
             final String pushCompletorName = completor.getName();
             final String pushTodoName = todo.getName();
-            runAfterCommit("done-push", () -> pushNotificationService.notifyTodoCompleted(
+            TransactionUtils.runAfterCommit("done-push", () -> pushNotificationService.notifyTodoCompleted(
                     completorUserId, pushListId, pushCompletorName, pushTodoName));
         }
 
@@ -485,67 +462,6 @@ public class TodoServiceImpl implements TodoService {
         todo.setCompletorUser(null);
         Todo updatedTodo = todoRepository.save(todo);
         return todoMapper.toDto(updatedTodo);
-    }
-
-    /**
-     * Откладывает побочный эффект до фиксации транзакции.
-     *
-     * <p>Причина: отправка помечена {@code @Async} и уходит в пул НЕМЕДЛЕННО, то есть до
-     * коммита, а отозвать отправленный пуш нельзя. Достижимых драйверов отката как минимум три.
-     * Первый — {@code @Version} у управляемой entity: UPDATE и проверка версии выполняются
-     * на коммитном flush, то есть ПОСЛЕ отправки (ровно случай {@code markAsDone}: одновременный
-     * тап по галочке двумя участниками штатен, проигравший получает 409 и откат). Второй —
-     * обычный сбой самого коммита (таймаут, дедлок, обрыв соединения), он возможен везде.
-     * Третий — любое исключение между регистрацией и коммитом, включая маппинг ответа ниже
-     * по методу и откат транзакции ВЫЗЫВАЮЩЕГО, если метод позовут из другого
-     * {@code @Transactional}. Список открытый: «мой сценарий сюда не попал» — не повод
-     * отправлять инлайново.
-     * А вот уникальный индекс {@code uq_todo_user_client_request_id} драйвером НЕ является:
-     * у {@code Todo} стратегия {@code IDENTITY}, поэтому {@code save()} выполняет INSERT сразу
-     * и 409 прилетает выше по методу, ещё до отправки.
-     *
-     * <p>Второй, более мягкий промах опаснее тем, что тише: получатель успевает перечитать
-     * ДОкоммитный снимок, то есть остаётся с устаревшими данными, ради обновления которых пуш
-     * и слался, — а второго пуша не будет.
-     *
-     * <p>{@code try/catch} обязателен: Spring зовёт {@code afterCommit} УЖЕ после коммита и
-     * пробрасывает исключение вызывающему, оставляя транзакцию зафиксированной. Без перехвата
-     * отказ постановки в пул (TaskRejectedException при shutdown) стал бы пятисоткой на
-     * успешно применённой правке, и клиент повторил бы запрос. Второе назначение перехвата —
-     * изоляция: {@code TransactionSynchronizationUtils.invokeAfterCommit} своего try/catch не
-     * имеет, и упавший колбэк отменил бы все зарегистрированные после него. Изоляция ровно
-     * до {@code RuntimeException}: {@code Error} проходит насквозь и колбэки после себя всё
-     * же отменит — сознательно, ловить {@code Throwable} здесь смысла нет.
-     *
-     * @param tag метка для логов, она же различает источники сбоя
-     */
-    private void runAfterCommit(String tag, Runnable action) {
-        if (TransactionSynchronizationManager.isSynchronizationActive()) {
-            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
-                @Override
-                public void afterCommit() {
-                    try {
-                        action.run();
-                    } catch (RuntimeException ex) {
-                        // Со стектрейсом, а не ex.toString(): здесь ловится обёртка
-                        // (TaskRejectedException и подобные), и весь смысл — в её причине.
-                        log.warn("[{}] afterCommit failed", tag, ex);
-                    }
-                }
-            });
-        } else {
-            // Без активной TX (теоретически — если кто-то позовёт метод вне @Transactional):
-            // эффект применяем сразу, в этом же потоке. Это единственная ветка, возвращающая
-            // ДОкоммитную семантику отправки, поэтому она WARN, а не DEBUG: в production-профиле
-            // пакет прибит к INFO (logback-spring.xml), и DEBUG-трипвайр был бы виден только
-            // на машине разработчика — то есть ровно там, где он не нужен.
-            log.warn("[{}] активной транзакции нет, выполняем сразу — отправка идёт ДО коммита", tag);
-            try {
-                action.run();
-            } catch (RuntimeException ex) {
-                log.warn("[{}] inline run failed", tag, ex);
-            }
-        }
     }
 
     /**

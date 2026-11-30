@@ -29,4 +29,21 @@ public final class TransactionCommitTestUtils {
         syncs.forEach(TransactionSynchronization::afterCommit);
         syncs.forEach(s -> s.afterCompletion(TransactionSynchronization.STATUS_COMMITTED));
     }
+
+    /**
+     * Та же последовательность для НЕуспешного завершения: {@code beforeCommit} успевает
+     * отработать, а {@code afterCommit} — нет. Именно поэтому отправка из {@code beforeCommit}
+     * нарушала бы инвариант ровно так же, как прямой вызов, и драйвер обязан её звать:
+     * иначе мутант «отправка в beforeCommit» выжил бы.
+     *
+     * <p>Статус — параметр: Spring использует {@code STATUS_ROLLED_BACK} на обычном откате и
+     * {@code STATUS_UNKNOWN}, когда исход коммита неизвестен. Инвариант требует молчания
+     * в обоих, и проверять надо оба.
+     */
+    public static void driveRollback(int status) {
+        List<TransactionSynchronization> syncs = TransactionSynchronizationManager.getSynchronizations();
+        syncs.forEach(s -> s.beforeCommit(false));
+        syncs.forEach(TransactionSynchronization::beforeCompletion);
+        syncs.forEach(s -> s.afterCompletion(status));
+    }
 }

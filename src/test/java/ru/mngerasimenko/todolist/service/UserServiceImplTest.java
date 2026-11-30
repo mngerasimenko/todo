@@ -6,6 +6,8 @@ import ch.qos.logback.core.read.ListAppender;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
@@ -323,6 +325,149 @@ class UserServiceImplTest {
         verify(repository, times(1)).saveAndFlush(any(User.class));
         verify(mapper, times(1)).toDto(savedUser);
         verify(passwordEncoder, times(1)).encode(anyString());
+    }
+
+    // ===== письмо верификации — strictly after commit =====
+
+    /**
+     * Регистрация: письмо с токеном верификации обязано уходить ТОЛЬКО после фиксации
+     * транзакции. Сейчас оно отправляется сразу после saveAndFlush, то есть до коммита;
+     * {@code @Async} ставит его в пул немедленно, и откат оставит получателя с письмом
+     * и мёртвым токеном — того же класса дефект, что закрывал job 488.
+     */
+    @Test
+    void createUser_WithActiveTransaction_SendsVerificationEmailOnlyAfterCommit() {
+        TransactionSynchronizationManager.initSynchronization();
+        try {
+            UserDto newUserDto = new UserDto();
+            newUserDto.setName("newuser");
+            newUserDto.setEmail("new@mail.ru");
+            newUserDto.setPassword("newpass");
+
+            User newUser = new User();
+            newUser.setName("newuser");
+            newUser.setEmail("new@mail.ru");
+            newUser.setPassword("newpass");
+
+            User savedUser = new User();
+            savedUser.setId(2L);
+            savedUser.setName("newuser");
+            savedUser.setEmail("new@mail.ru");
+            savedUser.setPassword("newpass");
+            savedUser.setAuthId("generated-auth-id");
+            savedUser.setPreferredEmailLocale("ru");
+
+            when(mapper.toEntity(newUserDto)).thenReturn(newUser);
+            when(passwordEncoder.encode(anyString())).thenReturn("$2a$10$encodedPassword");
+            when(repository.saveAndFlush(any(User.class))).thenReturn(savedUser);
+            when(mapper.toDto(savedUser)).thenReturn(newUserDto);
+
+            userService.createUser(newUserDto);
+
+            // До коммита письма быть не должно: отозвать отправленное нельзя.
+            verifyNoInteractions(emailService);
+
+            TransactionCommitTestUtils.driveCommit();
+
+            verify(emailService, times(1)).sendVerificationEmail(eq("new@mail.ru"), anyString(), eq("ru"));
+        } finally {
+            TransactionSynchronizationManager.clearSynchronization();
+        }
+    }
+
+    /**
+     * Критерий приёмки, а не «ещё не отправлено»: при ОТКАТЕ письма нет никогда.
+     * Драйвер зовёт {@code beforeCommit}, поэтому мутант «отправка в beforeCommit»
+     * тоже ловится: в Spring эта фаза успевает отработать на проигравшей транзакции.
+     */
+    @ParameterizedTest
+    @ValueSource(ints = {org.springframework.transaction.support.TransactionSynchronization.STATUS_ROLLED_BACK,
+            org.springframework.transaction.support.TransactionSynchronization.STATUS_UNKNOWN})
+    void createUser_TransactionNotCommitted_SendsNoVerificationEmail(int status) {
+        TransactionSynchronizationManager.initSynchronization();
+        try {
+            UserDto newUserDto = new UserDto();
+            newUserDto.setName("newuser");
+            newUserDto.setEmail("new@mail.ru");
+            newUserDto.setPassword("newpass");
+
+            User newUser = new User();
+            newUser.setName("newuser");
+            newUser.setEmail("new@mail.ru");
+            newUser.setPassword("newpass");
+
+            User savedUser = new User();
+            savedUser.setId(2L);
+            savedUser.setName("newuser");
+            savedUser.setEmail("new@mail.ru");
+            savedUser.setPreferredEmailLocale("ru");
+
+            when(mapper.toEntity(newUserDto)).thenReturn(newUser);
+            when(passwordEncoder.encode(anyString())).thenReturn("$2a$10$encodedPassword");
+            when(repository.saveAndFlush(any(User.class))).thenReturn(savedUser);
+
+            userService.createUser(newUserDto);
+            TransactionCommitTestUtils.driveRollback(status);
+
+            verifyNoInteractions(emailService);
+        } finally {
+            TransactionSynchronizationManager.clearSynchronization();
+        }
+    }
+
+    /**
+     * Смена email: письмо верификации на новый адрес — тоже только после коммита.
+     * Откат оставил бы пользователя с письмом на адрес, который в БД не сохранился.
+     */
+    @Test
+    void changeEmail_WithActiveTransaction_SendsVerificationEmailOnlyAfterCommit() {
+        TransactionSynchronizationManager.initSynchronization();
+        try {
+            User foundUser = new User();
+            foundUser.setId(1L);
+            foundUser.setEmail("old@mail.ru");
+            foundUser.setEmailVerified(true);
+            foundUser.setPreferredEmailLocale("ru");
+
+            when(repository.findById(1L)).thenReturn(Optional.of(foundUser));
+            when(repository.findByEmailHash("new@mail.ru")).thenReturn(null);
+            when(repository.saveAndFlush(any(User.class))).thenReturn(foundUser);
+
+            userService.changeEmail(1L, "new@mail.ru");
+
+            verifyNoInteractions(emailService);
+
+            TransactionCommitTestUtils.driveCommit();
+
+            verify(emailService, times(1)).sendVerificationEmail(eq("new@mail.ru"), anyString(), eq("ru"));
+        } finally {
+            TransactionSynchronizationManager.clearSynchronization();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {org.springframework.transaction.support.TransactionSynchronization.STATUS_ROLLED_BACK,
+            org.springframework.transaction.support.TransactionSynchronization.STATUS_UNKNOWN})
+    void changeEmail_TransactionNotCommitted_SendsNoVerificationEmail(int status) {
+        TransactionSynchronizationManager.initSynchronization();
+        try {
+            User foundUser = new User();
+            foundUser.setId(1L);
+            foundUser.setEmail("old@mail.ru");
+            foundUser.setEmailVerified(true);
+            foundUser.setPreferredEmailLocale("ru");
+
+            when(repository.findById(1L)).thenReturn(Optional.of(foundUser));
+            when(repository.findByEmailHash("new@mail.ru")).thenReturn(null);
+            when(repository.saveAndFlush(any(User.class))).thenReturn(foundUser);
+
+            userService.changeEmail(1L, "new@mail.ru");
+            TransactionCommitTestUtils.driveRollback(status);
+
+            verifyNoInteractions(emailService);
+        } finally {
+            TransactionSynchronizationManager.clearSynchronization();
+        }
     }
 
     @Test

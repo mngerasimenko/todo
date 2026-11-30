@@ -1,10 +1,16 @@
 package ru.mngerasimenko.todolist.service;
 
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.slf4j.LoggerFactory;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import ru.mngerasimenko.todolist.dto.TodoDto;
@@ -21,15 +27,19 @@ import ru.mngerasimenko.todolist.repository.TaskListRepository;
 import ru.mngerasimenko.todolist.repository.TaskListUserRepository;
 import ru.mngerasimenko.todolist.repository.TodoRepository;
 import ru.mngerasimenko.todolist.repository.UserRepository;
+import ru.mngerasimenko.todolist.util.TransactionCommitTestUtils;
+import ru.mngerasimenko.todolist.util.TransactionUtils;
 
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
+import java.util.List;
 import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -511,5 +521,110 @@ class TodoServiceImplDueRulesRealMapperTest {
         todoService.updateTodo(7L, dto, 1L);
 
         verify(pushNotificationService).notifyTodoUpdated(3L, 1L, 7L);
+    }
+
+    // ===== sync-push через общий хелпер: те же гарантии, что у остальных отправок =====
+
+    /**
+     * Откат: рассылки нет. Ручная копия в updateTodo сейчас откладывает отправку правильно,
+     * но проверяем инвариант целиком — после перевода на {@code TransactionUtils.runAfterCommit}
+     * он не должен измениться. {@code beforeCommit} драйвер зовёт намеренно: отправка,
+     * переехавшая туда, ловится этой же проверкой.
+     */
+    @ParameterizedTest
+    @ValueSource(ints = {TransactionSynchronization.STATUS_ROLLED_BACK,
+            TransactionSynchronization.STATUS_UNKNOWN})
+    void updateTodo_TransactionNotCommitted_SendsNoSyncPush(int status) {
+        TransactionSynchronizationManager.initSynchronization();
+        try {
+            Todo existing = sharedTodo();
+            when(flagStore.isEnabled(FeatureFlag.TODO_UPDATE_SYNC_PUSH)).thenReturn(true);
+
+            TodoDto dto = dtoFor(existing);
+            dto.setName("Полить огурцы");
+
+            todoService.updateTodo(7L, dto, 1L);
+            TransactionCommitTestUtils.driveRollback(status);
+
+            verify(pushNotificationService, never()).notifyTodoUpdated(anyLong(), anyLong(), anyLong());
+        } finally {
+            TransactionSynchronizationManager.clearSynchronization();
+        }
+    }
+
+    /**
+     * «Второй вход» по требованию наряда: ручная копия sync-push без перехвата исключения
+     * срывала бы следующие колбэки — фаза afterCommit в Spring идёт без try/catch между
+     * колбэками. Проверяем изоляцию, а не только факт отправки: за sync-push регистрируется
+     * независимая синхронизация, и она обязана отработать даже после отказа пула.
+     */
+    @Test
+    void updateTodo_SyncPushRejectedByPool_DoesNotThrowAndDoesNotCancelLaterCallbacks() {
+        TransactionSynchronizationManager.initSynchronization();
+        try {
+            Todo existing = sharedTodo();
+            when(flagStore.isEnabled(FeatureFlag.TODO_UPDATE_SYNC_PUSH)).thenReturn(true);
+            doThrow(new RuntimeException("pool is shutting down"))
+                    .when(pushNotificationService)
+                    .notifyTodoUpdated(anyLong(), anyLong(), anyLong());
+
+            TodoDto dto = dtoFor(existing);
+            dto.setName("Полить огурцы");
+
+            todoService.updateTodo(7L, dto, 1L);
+
+            java.util.concurrent.atomic.AtomicBoolean nextCallbackRan =
+                    new java.util.concurrent.atomic.AtomicBoolean(false);
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    nextCallbackRan.set(true);
+                }
+            });
+
+            org.assertj.core.api.Assertions.assertThatCode(TransactionCommitTestUtils::driveCommit)
+                    .doesNotThrowAnyException();
+
+            // Строгость стабов Mockito: иначе тест остался бы зелёным и в случае,
+            // когда пуш вообще перестал регистрироваться.
+            verify(pushNotificationService).notifyTodoUpdated(3L, 1L, 7L);
+            org.assertj.core.api.Assertions.assertThat(nextCallbackRan)
+                    .as("отказ пула в sync-push не должен срывать следующий колбэк")
+                    .isTrue();
+        } finally {
+            TransactionSynchronizationManager.clearSynchronization();
+        }
+    }
+
+    /**
+     * Расхождение, которое наряд требует воспроизвести: в ветке без активной транзакции
+     * хелпер пишет WARN «отправка идёт ДО коммита», а ручная копия молчала. Ветка живая:
+     * сервис зовётся вне прокси @Transactional и без поднятой синхронизации.
+     */
+    @Test
+    void updateTodo_WithoutActiveTransaction_SendsSyncPushInlineAndWarns() {
+        Todo existing = sharedTodo();
+        when(flagStore.isEnabled(FeatureFlag.TODO_UPDATE_SYNC_PUSH)).thenReturn(true);
+
+        TodoDto dto = dtoFor(existing);
+        dto.setName("Полить огурцы");
+
+        Logger logger = (Logger) LoggerFactory.getLogger(TransactionUtils.class);
+        ListAppender<ILoggingEvent> appender = new ListAppender<>();
+        appender.start();
+        logger.addAppender(appender);
+        try {
+            todoService.updateTodo(7L, dto, 1L);
+
+            verify(pushNotificationService).notifyTodoUpdated(3L, 1L, 7L);
+            boolean warned = appender.list.stream()
+                    .anyMatch(e -> e.getFormattedMessage().contains("[sync-push]")
+                            && e.getFormattedMessage().contains("активной транзакции нет"));
+            assertThat(warned)
+                    .as("ветка без транзакции обязана оставить WARN; лог: " + appender.list)
+                    .isTrue();
+        } finally {
+            logger.detachAppender(appender);
+        }
     }
 }
