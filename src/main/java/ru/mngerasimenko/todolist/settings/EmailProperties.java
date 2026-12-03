@@ -14,6 +14,6 @@ public class EmailProperties {
     private String from = "noreply@keepware.ru";
     private String baseUrl = "https://todo.keepware.ru";
     private int verificationTokenTtlHours = 24;
-    private int resetTokenTtlHours = 24;
+    private int resetTokenTtlHours = 1;
     private int inviteTokenTtlHours = 24;
 }
